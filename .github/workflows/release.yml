@@ -1,0 +1,220 @@
+name: Build and Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag do GitHub Release (ex.: v0.9.0)'
+        required: true
+        default: 'v0.9.0'
+        type: string
+      prerelease:
+        description: 'Marcar como pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-launcher:
+    name: Build Linux native launcher
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    outputs:
+      build_id: ${{ steps.build.outputs.build_id }}
+      launcher_sha256: ${{ steps.build.outputs.launcher_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          npm install --global pnpm@11.21.0
+          rustc --version
+          cargo --version
+
+      - name: Build native Linux Tauri launcher
+        id: build
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+        run: |
+          set -euo pipefail
+          bash linux/build-native.sh | tee "$RUNNER_TEMP/linux-build.out"
+          build_id=$(sed -n 's/^BuildId=//p' "$RUNNER_TEMP/linux-build.out" | tail -n1)
+          launcher_path=$(sed -n 's/^LinuxLauncher=//p' "$RUNNER_TEMP/linux-build.out" | tail -n1)
+          launcher_sha=$(sed -n 's/^LinuxLauncherSha256=//p' "$RUNNER_TEMP/linux-build.out" | tail -n1)
+          test -n "$build_id"
+          test -f "$launcher_path"
+          test -n "$launcher_sha"
+          echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
+          echo "launcher_sha256=$launcher_sha" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/linux-artifact"
+          cp "$launcher_path" "$RUNNER_TEMP/linux-artifact/larp-launcher"
+
+      - name: Upload Linux launcher artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-launcher
+          path: ${{ runner.temp }}/linux-artifact/larp-launcher
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-release:
+    name: Build Windows + Linux release packages
+    needs: linux-launcher
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Linux launcher artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-launcher
+          path: ${{ runner.temp }}\linux-launcher
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pnpm, NSIS and verify Rust toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hasNsis = (Get-Command makensis.exe -ErrorAction SilentlyContinue) -or
+            (Test-Path -LiteralPath 'C:\Program Files (x86)\NSIS\makensis.exe') -or
+            (Test-Path -LiteralPath 'C:\Program Files\NSIS\makensis.exe')
+          if (-not $hasNsis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and package Windows + Linux release
+        env:
+          VODKA_BUILD_ID: ${{ needs.linux-launcher.outputs.build_id }}
+          LINUX_LAUNCHER_SHA256: ${{ needs.linux-launcher.outputs.launcher_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $linuxLauncher = Join-Path $env:RUNNER_TEMP 'linux-launcher\larp-launcher'
+          $targetDir = Join-Path $env:RUNNER_TEMP 'vodka-target'
+          .\scripts\build-release.ps1 `
+            -TargetDir $targetDir `
+            -WithLinux `
+            -LinuxLauncher $linuxLauncher `
+            -LinuxLauncherSha256 $env:LINUX_LAUNCHER_SHA256 `
+            -BuildId $env:VODKA_BUILD_ID
+
+      - name: Upload release artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-release-dist
+          path: |
+            dist/vodka-win64.zip
+            dist/VODKA-Setup.exe
+            dist/vodka-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG.Trim()
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Tag invalida: '$tag'. Use formato SemVer como v0.9.0."
+          }
+
+          $assets = @(
+            'dist\vodka-win64.zip',
+            'dist\VODKA-Setup.exe',
+            'dist\vodka-linux-x86_64.tar.gz',
+            'dist\SHA256SUMS.txt'
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "Artefato esperado ausente: $asset"
+            }
+          }
+
+          $sums = (Get-Content -LiteralPath 'dist\SHA256SUMS.txt' -Raw).Trim()
+          $template = @'
+Build automático (Windows + Linux) gerado via GitHub Actions a partir do commit `__SHA__`.
+
+### Arquivos incluídos
+- `vodka-win64.zip` — Windows x64 portátil
+- `VODKA-Setup.exe` — Instalador Windows x64 (NSIS)
+- `vodka-linux-x86_64.tar.gz` — Linux x86_64 (launcher nativo + camada)
+- `SHA256SUMS.txt` — Hashes SHA-256 desta build
+
+### SHA-256
+```text
+__SUMS__
+```
+'@
+          $notes = $template.Replace('__SHA__', $env:GITHUB_SHA).Replace('__SUMS__', $sums)
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
+
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($exists) {
+            & gh release edit $tag --title "VODKA $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $createArgs = @(
+              'release', 'create', $tag,
+              '--title', "VODKA $tag",
+              '--target', $env:GITHUB_SHA,
+              '--notes-file', $notesFile
+            )
+            if ($env:IS_PRERELEASE -eq 'true' -or $tag -match '-') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs @assets
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
