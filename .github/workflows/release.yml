@@ -177,21 +177,21 @@ jobs:
           }
 
           $sums = (Get-Content -LiteralPath 'dist\SHA256SUMS.txt' -Raw).Trim()
-          $template = @'
-Build automático (Windows + Linux) gerado via GitHub Actions a partir do commit `__SHA__`.
-
-### Arquivos incluídos
-- `vodka-win64.zip` — Windows x64 portátil
-- `VODKA-Setup.exe` — Instalador Windows x64 (NSIS)
-- `vodka-linux-x86_64.tar.gz` — Linux x86_64 (launcher nativo + camada)
-- `SHA256SUMS.txt` — Hashes SHA-256 desta build
-
-### SHA-256
-```text
-__SUMS__
-```
-'@
-          $notes = $template.Replace('__SHA__', $env:GITHUB_SHA).Replace('__SUMS__', $sums)
+          $notesLines = @(
+            ('Build automático (Windows + Linux) gerado via GitHub Actions a partir do commit `' + $env:GITHUB_SHA + '`.'),
+            '',
+            '### Arquivos incluídos',
+            '- `vodka-win64.zip` — Windows x64 portátil',
+            '- `VODKA-Setup.exe` — Instalador Windows x64 (NSIS)',
+            '- `vodka-linux-x86_64.tar.gz` — Linux x86_64 (launcher nativo + camada)',
+            '- `SHA256SUMS.txt` — Hashes SHA-256 desta build',
+            '',
+            '### SHA-256',
+            '```text',
+            $sums,
+            '```'
+          )
+          $notes = $notesLines -join "`n"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8
 
