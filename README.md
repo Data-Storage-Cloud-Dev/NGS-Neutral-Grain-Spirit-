@@ -1,3 +1,12 @@
+> [!NOTE]
+> ## Sobre este repositório
+>
+> Este repositório contém os arquivos da última build do **VODKA** (**v0.9.0**) que eu baixei e estou disponibilizando aqui para quem quiser **usar**, **conhecer** e **estudar** as tecnologias e funções aplicadas no projeto.
+>
+> Abaixo segue o `README.md` original na íntegra.
+
+---
+
 # VODKA
 
 **[🌐 vodka.build](https://vodka.build/)** · **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
